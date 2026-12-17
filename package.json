@@ -1,0 +1,49 @@
+{
+  "name": "pos-comercial-express",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Punto de venta local con sincronizacion opcional a Google Sheets",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "45.8.1",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "tar": "8.1.9"
+  },
+  "build": {
+    "appId": "com.ferchogx.poscomercialexpress",
+    "productName": "POS Comercial Express",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "posfer1112 (1).html",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "POS Comercial Express"
+    }
+  }
+}

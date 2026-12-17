@@ -1822,6 +1822,24 @@
         <label>URL Web App Google Apps Script (Google Sheets y Drive)</label>
         <input id="cfg-webhook" placeholder="https://script.google.com/macros/s/.../exec" />
 
+        <label>Clave privada para respaldos en Drive</label>
+        <input id="cfg-backup-key" type="password" autocomplete="new-password" placeholder="La misma clave configurada en Apps Script" />
+        <div style="font-size:0.78rem; color:var(--muted); margin:4px 0 10px;">
+          Configura esta misma clave como POS_BACKUP_KEY en las propiedades del proyecto de Apps Script.
+        </div>
+        <div class="row-2" style="align-items:end;">
+          <div>
+            <label for="backup-drive-list">Respaldos disponibles en Drive</label>
+            <select id="backup-drive-list"><option value="">Carga la lista de respaldos</option></select>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="listarRespaldosDrive()">Actualizar lista</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="restaurarRespaldoDrive()">Restaurar seleccionado</button>
+          </div>
+        </div>
+        <button type="button" class="btn btn-success" onclick="crearRespaldoDrive()">Crear respaldo ahora</button>
+        <div id="backup-drive-status" role="status" style="font-size:0.82rem; color:var(--muted); margin-top:8px;"></div>
+
         <div style="display:flex; flex-wrap:wrap; gap:8px;">
           <button class="btn btn-primary" onclick="guardarConfig()">Guardar marca e IVA</button>
           <button class="btn btn-success" onclick="sincronizarConGoogleSheets(false)">Sincronizar con Sheets</button>
@@ -2803,15 +2821,134 @@ function cancelarAjusteInventario(id) {
     cargarConfigForm();
     refrescarTodo();
   }
+
+  function obtenerConfigRespaldo() {
+    const url = String(state.config?.webhookUrl || document.getElementById("cfg-webhook")?.value || "").trim();
+    const clave = String(state.config?.backupKey || document.getElementById("cfg-backup-key")?.value || "").trim();
+    if (!url) throw new Error("Configura primero la URL de la Web App de Apps Script.");
+    if (!clave) throw new Error("Ingresa la clave privada de respaldos y guarda la configuración.");
+    return { url, clave };
+  }
+
+  async function solicitarAppsScriptRespaldo(payload) {
+    const { url, clave } = obtenerConfigRespaldo();
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ ...payload, backupKey: clave })
+    });
+    const data = await res.json();
+    if (!res.ok || !data || data.ok !== true) {
+      throw new Error(data?.error || `Apps Script respondió con HTTP ${res.status}.`);
+    }
+    return data;
+  }
+
+  function setEstadoRespaldoDrive(mensaje, error = false) {
+    const el = document.getElementById("backup-drive-status");
+    if (!el) return;
+    el.textContent = mensaje;
+    el.style.color = error ? "#b91c1c" : "var(--muted)";
+  }
+
+  async function crearRespaldoDrive(esAutomaticoAntesDeRestaurar = false) {
+    const boton = document.querySelector('[onclick="crearRespaldoDrive()"]');
+    if (boton) boton.disabled = true;
+    setEstadoRespaldoDrive("Creando respaldo completo en Google Drive...");
+    try {
+      const estadoRespaldo = JSON.parse(JSON.stringify(state));
+      if (estadoRespaldo.config) delete estadoRespaldo.config.backupKey;
+      const data = await solicitarAppsScriptRespaldo({
+        accion: "backup_crear",
+        empresa: state.config?.nombre || "Mi Negocio",
+        estado: estadoRespaldo
+      });
+      setEstadoRespaldoDrive(`Respaldo creado: ${data.nombre} (${data.tamanoBytes} bytes).`);
+      await listarRespaldosDrive(true);
+      return true;
+    } catch (error) {
+      setEstadoRespaldoDrive(error.message || String(error), true);
+      if (!esAutomaticoAntesDeRestaurar) alert("No se pudo crear el respaldo: " + (error.message || error));
+      return false;
+    } finally {
+      if (boton) boton.disabled = false;
+    }
+  }
+
+  async function listarRespaldosDrive(silencioso = false) {
+    const select = document.getElementById("backup-drive-list");
+    if (select) select.innerHTML = `<option value="">Cargando respaldos...</option>`;
+    setEstadoRespaldoDrive("Consultando respaldos en Google Drive...");
+    try {
+      const data = await solicitarAppsScriptRespaldo({ accion: "backup_listar" });
+      const respaldos = Array.isArray(data.respaldos) ? data.respaldos : [];
+      if (select) {
+        select.innerHTML = respaldos.map(r =>
+          `<option value="${escapeHtml(r.id)}">${escapeHtml(r.nombre)} — ${escapeHtml(r.creadoEn)}</option>`
+        ).join("") || `<option value="">No hay respaldos guardados</option>`;
+      }
+      setEstadoRespaldoDrive(
+        respaldos.length
+          ? `${respaldos.length} respaldo(s) disponible(s).`
+          : "Aún no hay respaldos en Google Drive."
+      );
+      return respaldos;
+    } catch (error) {
+      if (select) select.innerHTML = `<option value="">No se pudo cargar la lista</option>`;
+      setEstadoRespaldoDrive(error.message || String(error), true);
+      if (!silencioso) alert("No se pudo consultar la lista de respaldos: " + (error.message || error));
+      return [];
+    }
+  }
+
+  async function restaurarRespaldoDrive() {
+    const respaldoId = document.getElementById("backup-drive-list")?.value || "";
+    if (!respaldoId) return alert("Selecciona un respaldo de Google Drive.");
+    if (!confirm("La restauración reemplazará todos los datos locales del POS por el respaldo seleccionado. Antes se guardará el estado actual como respaldo de seguridad. ¿Continuar?")) return;
+
+    setEstadoRespaldoDrive("Guardando una copia de seguridad antes de restaurar...");
+    const respaldoPrevioOk = await crearRespaldoDrive(true);
+    if (!respaldoPrevioOk) {
+      return alert("No se restauró el respaldo porque no se pudo crear una copia de seguridad del estado actual.");
+    }
+
+    setEstadoRespaldoDrive("Descargando y validando el respaldo...");
+    try {
+      const data = await solicitarAppsScriptRespaldo({
+        accion: "backup_restaurar",
+        respaldoId
+      });
+      const restaurado = data.estado;
+      if (!restaurado || typeof restaurado !== "object" || Array.isArray(restaurado)
+        || !Array.isArray(restaurado.productos) || !Array.isArray(restaurado.ventas)) {
+        throw new Error("El archivo seleccionado no contiene un estado válido del POS.");
+      }
+
+      const configActual = state.config || {};
+      restaurado.config = restaurado.config && typeof restaurado.config === "object"
+        ? restaurado.config
+        : {};
+      restaurado.config.webhookUrl = configActual.webhookUrl || document.getElementById("cfg-webhook")?.value.trim() || "";
+      restaurado.config.backupKey = configActual.backupKey || document.getElementById("cfg-backup-key")?.value.trim() || "";
+      state = restaurado;
+      await saveState();
+      setEstadoRespaldoDrive(`Respaldo ${data.nombre} restaurado. Recargando el POS...`);
+      window.location.reload();
+    } catch (error) {
+      setEstadoRespaldoDrive(error.message || String(error), true);
+      alert("No se pudo restaurar el respaldo: " + (error.message || error));
+    }
+  }
+
 function renderClientesSelect() {
   const sel = document.getElementById("pos-cliente");
   const q = (document.getElementById("cli-buscar")?.value || "").trim().toLowerCase();
-  const listaCli = state.clientes || [];
+  const listaCli = Array.isArray(state.clientes) ? state.clientes : [];
 
   if (sel) {
     const prev = sel.value;
     sel.innerHTML = listaCli.map(c =>
-      `<option value="${c.id}">${c.nombre}${c.tel && c.tel !== "-" ? ` (${c.tel})` : ""}</option>`
+      `<option value="${escapeHtml(c.id)}">${escapeHtml(c.nombre)}${c.tel && c.tel !== "-" ? ` (${escapeHtml(c.tel)})` : ""}${c.dir ? ` — ${escapeHtml(c.dir)}` : ""}</option>`
     ).join("");
     if (prev && listaCli.some(c => String(c.id) === String(prev))) {
       sel.value = prev;
@@ -2833,12 +2970,43 @@ function renderClientesSelect() {
     }
     body.innerHTML = filtrados.map(c => `
       <tr>
-        <td><strong>${c.nombre}</strong></td>
-        <td>${c.tel || "-"}</td>
-        <td>${c.dir || "-"}</td>
+        <td><strong>${escapeHtml(c.nombre)}</strong></td>
+        <td>${escapeHtml(c.tel || "-")}</td>
+        <td>${escapeHtml(c.dir || "-")}</td>
       </tr>
     `).join("") || `<tr><td colspan="3" style="color:var(--muted);">No hay clientes registrados.</td></tr>`;
   }
+}
+
+function agregarCliente() {
+  const nombre = String(document.getElementById("cli-nombre")?.value || "").trim();
+  const tel = String(document.getElementById("cli-tel")?.value || "").trim();
+  const dir = String(document.getElementById("cli-dir")?.value || "").trim();
+
+  if (!nombre) return alert("Ingresa el nombre del cliente.");
+
+  if (!Array.isArray(state.clientes)) state.clientes = [];
+  const normalizarTexto = valor => String(valor || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const normalizarTelefono = valor => String(valor || "").replace(/\D/g, "");
+  const nombreNormalizado = normalizarTexto(nombre);
+  const telefonoNormalizado = normalizarTelefono(tel);
+  const direccionNormalizada = normalizarTexto(dir);
+  const duplicado = state.clientes.find(c =>
+    normalizarTexto(c.nombre) === nombreNormalizado
+    && normalizarTelefono(c.tel) === telefonoNormalizado
+    && normalizarTexto(c.dir) === direccionNormalizada
+  );
+  if (duplicado) {
+    return alert(`Ya existe un registro de ${duplicado.nombre} con ese teléfono y dirección.`);
+  }
+
+  state.clientes.push({ id: Date.now(), nombre, tel, dir });
+  saveState();
+  document.getElementById("cli-nombre").value = "";
+  document.getElementById("cli-tel").value = "";
+  document.getElementById("cli-dir").value = "";
+  renderClientesSelect();
+  sincronizarConGoogleSheets(true);
 }
 
 function guardarMetasMeses() {
@@ -3260,6 +3428,18 @@ function guardarMetasMeses() {
       fotoFecha: e.fotoFecha || ""
     }));
 
+    const detalleVentasParaSheet = state.ventas.flatMap(v =>
+      (v.items || []).map((item, idx) => ({
+        ...(item && typeof item === "object" ? item : { detalle: String(item || "") }),
+        ticketId: v.ticketId,
+        folio: v.folio,
+        fechaDia: v.fechaDia || (v.fechaISO || "").slice(0, 10),
+        sucursalId: v.sucursalId || state.sucursalActivaId,
+        cliente: v.cliente || "",
+        renglon: idx + 1
+      }))
+    );
+
     const payload = {
       empresa: state.config.nombre || "Mi Negocio",
       actualizadoEn: new Date().toISOString(),
@@ -3274,7 +3454,11 @@ function guardarMetasMeses() {
       inventarios: state.productos || [],
       proveedores: state.proveedores || [],
       envios: enviosParaSheet,
-      clientes: state.clientes || []
+      clientes: state.clientes || [],
+      vendedores: state.vendedores || [],
+      detalleVentas: detalleVentasParaSheet,
+      conteosPorSucursal: state.conteosPorSucursal || {},
+      arqueosPorSucursal: state.arqueosPorSucursal || {}
     };
 
     try {
@@ -3284,11 +3468,12 @@ function guardarMetasMeses() {
         body: JSON.stringify(payload)
       });
       const data = await res.json();
-      if (!silencioso) {
-        alert(data && data.ok
-          ? "Sincronización completada con Google Sheets."
-          : "Sincronización enviada a Google Sheets.");
+      if (!data || data.ok !== true) {
+        const mensaje = data?.error || "Google Apps Script no confirmó la sincronización.";
+        if (!silencioso) alert("No se pudo sincronizar con Google Sheets: " + mensaje);
+        return { ok: false, error: mensaje };
       }
+      if (!silencioso) alert("Sincronización completada con Google Sheets.");
       return { ok: true, data };
     } catch (err) {
       try {
@@ -7387,6 +7572,7 @@ function imprimirTicket58mm(venta, direccion = "Mostrador") {
   setVal("cfg-iva-pct", state.config.ivaPct ?? 16);
   setVal("cfg-iva-modo", state.config.ivaModo || "excluido");
   setVal("cfg-webhook", state.config.webhookUrl || "");
+  setVal("cfg-backup-key", state.config.backupKey || "");
 
   const grid = document.getElementById("metas-meses-grid");
   if (grid) {
@@ -7420,6 +7606,7 @@ function imprimirTicket58mm(venta, direccion = "Mostrador") {
     state.config.ivaPct = Math.max(0, Math.min(100, Number(document.getElementById("cfg-iva-pct").value) || 0));
     state.config.ivaModo = document.getElementById("cfg-iva-modo").value === "incluido" ? "incluido" : "excluido";
     state.config.webhookUrl = document.getElementById("cfg-webhook").value.trim();
+    state.config.backupKey = document.getElementById("cfg-backup-key").value.trim();
     saveState();
     refrescarTodo();
     sincronizarConGoogleSheets(true);
